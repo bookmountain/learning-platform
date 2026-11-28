@@ -1,3 +1,5 @@
+import { highlightLines } from "./highlight.js";
+
 const panelKey = "learning-platform-file-panel-v1";
 const preferredExtKey = "learning-platform-file-ext-v1";
 const textResourceExts = new Set([".txt", ".sql", ".csv", ".json", ".md", ".markdown"]);
@@ -291,7 +293,7 @@ export function createFileViewer(els, { encodePath }) {
         setMessage("Binary file. Download the resource to open it.");
         return;
       }
-      showCode(new TextDecoder("utf-8").decode(bytes).replace(/^\uFEFF/, ""));
+      showCode(new TextDecoder("utf-8").decode(bytes).replace(/^\uFEFF/, ""), fileExt(name));
     } catch (error) {
       if (version !== viewer.requestVersion) return;
       setMessage(`Could not load file: ${error.message}`);
@@ -312,14 +314,24 @@ export function createFileViewer(els, { encodePath }) {
     els.fileMessage.textContent = message;
   }
 
-  function showCode(text) {
+  function showCode(text, ext) {
     setMessage("");
-    const lines = text.replace(/\r\n?/g, "\n").replace(/\n$/, "").split("\n");
+    const lines = highlightLines(text.replace(/\r\n?/g, "\n").replace(/\n$/, ""), ext);
     const fragment = document.createDocumentFragment();
-    lines.forEach((line, index) => {
+    lines.forEach((tokens, index) => {
       const row = document.createElement("span");
       row.className = "code-line";
-      appendLinkified(row, index < lines.length - 1 ? `${line}\n` : line);
+      for (const token of tokens) {
+        if (token.type === "plain") {
+          appendLinkified(row, token.text);
+        } else {
+          const span = document.createElement("span");
+          span.className = `tok-${token.type}`;
+          appendLinkified(span, token.text);
+          row.append(span);
+        }
+      }
+      if (index < lines.length - 1) row.append("\n");
       fragment.append(row);
     });
     els.fileCode.replaceChildren(fragment);

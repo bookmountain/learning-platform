@@ -1458,7 +1458,44 @@ textarea:focus {
 }
 
 .code-line a {
-  color: #7ddfd4;
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-color: rgba(125, 223, 212, 0.6);
+}
+
+.tok-comment {
+  color: #7f8ea3;
+  font-style: italic;
+}
+
+.tok-keyword {
+  color: #c792ea;
+}
+
+.tok-string {
+  color: #c3e88d;
+}
+
+.tok-number,
+.tok-literal {
+  color: #f78c6c;
+}
+
+.tok-function {
+  color: #82aaff;
+}
+
+.tok-type {
+  color: #ffcb6b;
+}
+
+.tok-property,
+.tok-variable {
+  color: #89ddff;
+}
+
+.tok-meta {
+  color: #ff9cac;
 }
 
 .code-line::before {
