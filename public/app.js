@@ -1,3 +1,4 @@
+import { createFileViewer, isViewableResource } from "./file-viewer.js";
 import { applyLessonCompletion } from "./progress.js";
 import { formatDuration, formatTime } from "./time.js";
 
@@ -81,6 +82,22 @@ const els = {
   themeToggle: document.querySelector("#themeToggle"),
   logoutButton: document.querySelector("#logoutButton"),
 };
+
+const fileViewer = createFileViewer(
+  {
+    filePanel: document.querySelector("#filePanel"),
+    fileTabs: document.querySelector("#fileTabs"),
+    fileDownload: document.querySelector("#fileDownload"),
+    fileClose: document.querySelector("#fileClose"),
+    fileTree: document.querySelector("#fileTree"),
+    filePath: document.querySelector("#filePath"),
+    fileCopy: document.querySelector("#fileCopy"),
+    fileMessage: document.querySelector("#fileMessage"),
+    fileCode: document.querySelector("#fileCode"),
+    fileImage: document.querySelector("#fileImage"),
+  },
+  { encodePath }
+);
 
 applyTheme(state.theme);
 trackTopbarHeight();
@@ -261,6 +278,7 @@ function renderEmptyLibrary() {
   els.lessonMeta.textContent = "Ready";
   els.lessonTitle.textContent = "No lesson selected";
   els.resourceStrip.hidden = true;
+  fileViewer.hide();
   els.transcriptList.innerHTML = `<p class="empty-state">Mount a folder containing courses/ and tutorials/ into /app/resources.</p>`;
   els.playlistCount.textContent = "0 lessons";
   els.wideSectionList.innerHTML = "";
@@ -826,6 +844,7 @@ function renderResources(lesson) {
   const resources = lesson.resources || [];
   els.resourceStrip.innerHTML = "";
   els.resourceStrip.hidden = resources.length === 0;
+  fileViewer.showLesson(lesson);
   if (!resources.length) return;
 
   const title = document.createElement("strong");
@@ -840,7 +859,13 @@ function renderResourceLinks(resources, container) {
     item.className = "resource-chip";
     item.innerHTML = `<span>${escapeHtml(resource.name)}</span>`;
 
-    if (isOpenable(resource.ext)) {
+    if (isViewableResource(resource.ext)) {
+      const view = document.createElement("button");
+      view.type = "button";
+      view.textContent = "View";
+      view.addEventListener("click", () => fileViewer.showResource(resource));
+      item.append(view);
+    } else if (isOpenable(resource.ext)) {
       const open = document.createElement("a");
       open.href = resource.mediaUrl;
       open.target = "_blank";

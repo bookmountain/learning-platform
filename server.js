@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { parseMarkdownImage } from "./markdown-image.js";
 import { inlineMarkdown } from "./markdown-inline.js";
 import { parseMarkdownTable } from "./markdown-table.js";
+import { listZipEntries, readZipEntry } from "./zip-reader.js";
 
 const appRoot = path.dirname(fileURLToPath(import.meta.url));
 const publicRoot = path.join(appRoot, "public");
@@ -32,6 +33,7 @@ const progressDb = openProgressDatabase();
 const videoExts = new Set([".mp4", ".m4v", ".webm", ".mkv", ".mov"]);
 const captionExts = new Set([".srt", ".vtt"]);
 const tutorialExts = new Set([".md", ".markdown", ".html", ".htm"]);
+const zipPreviewMaxBytes = 2 * 1024 * 1024;
 const resourceExts = new Set([
   ".html",
   ".htm",
@@ -143,6 +145,16 @@ createServer(async (req, res) => {
 
     if (pathname.startsWith("/api/transcript/")) {
       await sendTranscript(res, routeRemainder(pathname, "/api/transcript/"));
+      return;
+    }
+
+    if (pathname.startsWith("/api/zip/")) {
+      await sendZipListing(res, routeRemainder(pathname, "/api/zip/"));
+      return;
+    }
+
+    if (pathname.startsWith("/zip-entry/")) {
+      await sendZipEntry(res, routeRemainder(pathname, "/zip-entry/"), requestUrl.searchParams.get("entry") || "");
       return;
     }
 
@@ -646,7 +658,7 @@ function chooseCaption(video, captions) {
 
 async function servePublic(req, res, pathname) {
   const relPath = pathname === "/" ? "index.html" : pathname.slice(1);
-  if (!["index.html", "app.js", "progress.js", "styles.css", "time.js"].includes(relPath)) return false;
+  if (!["index.html", "app.js", "file-viewer.js", "progress.js", "styles.css", "time.js"].includes(relPath)) return false;
   await serveFile(req, res, publicRoot, relPath, { download: false });
   return true;
 }
@@ -751,6 +763,41 @@ async function sendTranscript(res, requestedPath) {
   const text = await readFile(absolutePath, "utf8");
   const cues = ext === ".srt" ? parseSrt(text) : parseVtt(text);
   sendJson(res, cues);
+}
+
+async function sendZipListing(res, requestedPath) {
+  const absolutePath = safeResolve(resourcesRoot, requestedPath);
+  if (path.extname(absolutePath).toLowerCase() !== ".zip") {
+    sendText(res, 404, "Archive not found");
+    return;
+  }
+
+  const entries = (await listZipEntries(absolutePath))
+    .filter((entry) => !entry.directory && !isIgnoredZipEntry(entry.name))
+    .map((entry) => ({ name: entry.name, size: entry.size, previewable: !entry.encrypted && entry.size <= zipPreviewMaxBytes }))
+    .sort((a, b) => naturalCompare(a.name, b.name));
+  sendJson(res, { entries, maxPreviewBytes: zipPreviewMaxBytes });
+}
+
+async function sendZipEntry(res, requestedPath, entryName) {
+  const absolutePath = safeResolve(resourcesRoot, requestedPath);
+  if (path.extname(absolutePath).toLowerCase() !== ".zip" || !entryName) {
+    sendText(res, 404, "Archive entry not found");
+    return;
+  }
+
+  const data = await readZipEntry(absolutePath, entryName, zipPreviewMaxBytes);
+  res.writeHead(200, {
+    "Cache-Control": "private, no-store",
+    "Content-Type": "application/octet-stream",
+    "Content-Length": data.length,
+    "X-Content-Type-Options": "nosniff",
+  });
+  res.end(data);
+}
+
+function isIgnoredZipEntry(name) {
+  return name.split("/").some((part) => part === "__MACOSX" || part === ".DS_Store" || part.startsWith("._"));
 }
 
 async function sendSectionZip(res, sectionRel) {

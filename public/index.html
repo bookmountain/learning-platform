@@ -138,6 +138,29 @@
         </section>
 
         <section class="study-grid">
+          <div id="filePanel" class="study-panel file-panel" hidden>
+            <div class="panel-heading">
+              <h3>Files</h3>
+              <div id="fileTabs" class="file-tabs" aria-label="Lesson resources"></div>
+              <div class="file-actions">
+                <a id="fileDownload" href="#">Download</a>
+                <button id="fileClose" type="button">Close</button>
+              </div>
+            </div>
+            <div class="file-body">
+              <nav id="fileTree" class="file-tree" aria-label="Files in archive"></nav>
+              <div class="file-content">
+                <div class="file-content-heading">
+                  <span id="filePath" class="file-path"></span>
+                  <button id="fileCopy" type="button" hidden>Copy</button>
+                </div>
+                <p id="fileMessage" class="file-note" hidden></p>
+                <pre id="fileCode" class="file-code" hidden></pre>
+                <img id="fileImage" class="file-image" alt="" hidden />
+              </div>
+            </div>
+          </div>
+
           <div class="study-panel transcript-panel">
             <div class="panel-heading">
               <h3 id="supportTitle">Transcript</h3>
