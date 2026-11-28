@@ -31,7 +31,7 @@ const sourceExts = [
 const urlPattern = /https?:\/\/[^\s<>"')\]]+/g;
 
 export function isViewableResource(ext) {
-  return ext === ".zip" || textResourceExts.has(ext);
+  return ext === ".zip" || textResourceExts.has(ext) || sourceExts.includes(ext);
 }
 
 export function fileExt(name) {

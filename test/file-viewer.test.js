@@ -7,6 +7,7 @@ test("isViewableResource covers archives and plain text resources", () => {
   assert.equal(isViewableResource(".zip"), true);
   assert.equal(isViewableResource(".txt"), true);
   assert.equal(isViewableResource(".sql"), true);
+  assert.equal(isViewableResource(".py"), true);
   assert.equal(isViewableResource(".pdf"), false);
   assert.equal(isViewableResource(".pptx"), false);
 });
