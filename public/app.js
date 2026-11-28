@@ -1,8 +1,8 @@
 import { createFileViewer, isViewableResource } from "./file-viewer.js";
-import { applyLessonCompletion } from "./progress.js";
+import { applyLessonCompletion, summarizeCourseTime } from "./progress.js";
 import { formatDuration, formatTime } from "./time.js";
 
-const storageKey = "learning-platform-progress-v2";
+const legacyProgressKey = "learning-platform-progress-v2";
 const layoutKey = "learning-platform-layout-v1";
 const themeKey = "learning-platform-theme-v1";
 const seekStepSeconds = 5;
@@ -18,7 +18,9 @@ const state = {
   activeItem: null,
   lessons: [],
   currentId: null,
-  progress: loadLocalProgress(),
+  progress: defaultProgress(),
+  progressKey: null,
+  progressUser: null,
   theme: initialTheme(),
   wideVideo: localStorage.getItem(layoutKey) === "wide-video",
   transcript: [],
@@ -39,6 +41,7 @@ const state = {
   tutorialRenderVersion: 0,
   tutorialScrollSaveTimer: null,
   tutorialScrollRestoring: false,
+  progressTimeFrame: null,
 };
 
 const els = {
@@ -64,6 +67,7 @@ const els = {
   overallPercent: document.querySelector("#overallPercent"),
   overallCount: document.querySelector("#overallCount"),
   overallBar: document.querySelector("#overallBar"),
+  overallTime: document.querySelector("#overallTime"),
   viewer: document.querySelector("#viewer"),
   playbackControls: document.querySelector("#playbackControls"),
   playbackRate: document.querySelector("#playbackRate"),
@@ -113,7 +117,10 @@ function trackTopbarHeight() {
 
 async function init() {
   try {
-    state.progress = await loadProgress();
+    const { user, canMigrateLegacyProgress } = await fetchJson("/auth/status");
+    state.progressUser = encodeURIComponent(user);
+    state.progressKey = `${legacyProgressKey}:${state.progressUser}`;
+    state.progress = await loadProgress({ migrateLegacy: canMigrateLegacyProgress });
     state.library = await fetchJson("/api/library");
     bindEvents();
     renderLibrary();
@@ -125,7 +132,7 @@ async function init() {
       state.library.items.find((item) => item.id === state.progress.lastItemId) || state.library.items[0];
     selectItem(rememberedItem?.id);
   } catch (error) {
-    if (error.status === 401) {
+    if (error.status === 401 || error.status === 409) {
       window.location.href = "/login";
       return;
     }
@@ -180,6 +187,9 @@ function bindEvents() {
   els.tutorialMain.addEventListener("scroll", handleTutorialScroll, { passive: true });
   window.addEventListener("scroll", handleTutorialScroll, { passive: true });
   window.addEventListener("pagehide", flushProgressForPageExit);
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) window.location.reload();
+  });
 }
 
 function selectItem(itemId, preferredLessonId = null) {
@@ -224,8 +234,12 @@ function selectLesson(lessonId, options = {}) {
 }
 
 function renderLibrary() {
+  const openFolders = new Set(
+    [...els.courseLibraryList.querySelectorAll(".library-folder[open]")].map((folder) => folder.dataset.folder)
+  );
   els.courseLibraryList.innerHTML = "";
   els.tutorialLibraryList.innerHTML = "";
+  const courseFolders = new Map();
   let courseCount = 0;
   let tutorialCount = 0;
 
@@ -248,7 +262,28 @@ function renderLibrary() {
       els.tutorialLibraryList.append(button);
     } else {
       courseCount += 1;
-      els.courseLibraryList.append(button);
+      const folderName = item.path.startsWith("neetcode/") ? "NeetCode" :
+        /^Udemy\b/i.test(item.folder) ? "Udemy" : "Other courses";
+      if (!courseFolders.has(folderName)) {
+        const folder = document.createElement("details");
+        folder.className = "library-folder";
+        folder.dataset.folder = folderName;
+        folder.open = openFolders.has(folderName);
+        const summary = document.createElement("summary");
+        const label = document.createElement("span");
+        label.textContent = folderName;
+        const count = document.createElement("small");
+        const children = document.createElement("div");
+        children.className = "library-folder-items";
+        summary.append(label, count);
+        folder.append(summary, children);
+        els.courseLibraryList.append(folder);
+        courseFolders.set(folderName, { folder, children, count });
+      }
+      const group = courseFolders.get(folderName);
+      group.children.append(button);
+      group.count.textContent = String(group.children.childElementCount);
+      group.folder.classList.toggle("is-active", Boolean(group.children.querySelector(".is-active")));
     }
   }
 
@@ -272,6 +307,7 @@ function renderEmptyLibrary() {
   els.overallPercent.textContent = "0%";
   els.overallCount.textContent = "No lessons scanned";
   els.overallBar.style.width = "0%";
+  els.overallTime.hidden = true;
   els.sectionList.innerHTML = `<p class="empty-state">No courses or tutorials were found in the mounted resources folder.</p>`;
   els.viewer.className = "viewer error";
   els.viewer.innerHTML = `<p>No learning materials found.</p>`;
@@ -279,7 +315,7 @@ function renderEmptyLibrary() {
   els.lessonTitle.textContent = "No lesson selected";
   els.resourceStrip.hidden = true;
   fileViewer.hide();
-  els.transcriptList.innerHTML = `<p class="empty-state">Mount a folder containing courses/ and tutorials/ into /app/resources.</p>`;
+  els.transcriptList.innerHTML = `<p class="empty-state">Mount a folder containing courses/, neetcode/, or tutorials/ into /app/resources.</p>`;
   els.playlistCount.textContent = "0 lessons";
   els.wideSectionList.innerHTML = "";
 }
@@ -364,6 +400,26 @@ function renderProgress() {
   els.overallPercent.textContent = `${percent}%`;
   els.overallCount.textContent = `${completed} of ${state.lessons.length} lessons complete`;
   els.overallBar.style.width = `${percent}%`;
+  renderProgressTime();
+}
+
+function renderProgressTime() {
+  state.progressTimeFrame = null;
+  const time = summarizeCourseTime(state.lessons, {
+    completed: state.progress.completed,
+    positions: state.progress.positions,
+    durationOf: lessonDuration,
+  });
+  els.overallTime.hidden = !time.total;
+  if (!time.total) return;
+  els.overallTime.textContent = `${formatTime(time.watched)} / ${formatTime(time.total)}`;
+  els.overallTime.title = `${formatTime(time.remaining)} left`;
+}
+
+// Durations and playback positions change often (probes, timeupdate); batch redraws per frame.
+function scheduleProgressTimeRender() {
+  if (state.progressTimeFrame) return;
+  state.progressTimeFrame = window.requestAnimationFrame(renderProgressTime);
 }
 
 function renderSidebar() {
@@ -561,6 +617,7 @@ function rememberLessonDuration(lessonId, duration, options = {}) {
 
   state.progress.durations[lessonId] = nextDuration;
   updateLessonDurationInRenderedLists(lessonId);
+  scheduleProgressTimeRender();
 
   if (options.save === "now") saveProgress();
   else if (options.save !== false) throttledSave();
@@ -730,10 +787,10 @@ function restoreTutorialScroll(lessonId, renderVersion) {
 function flushProgressForPageExit() {
   rememberCurrentTutorialScroll();
   const progress = normalizeProgress(state.progress);
-  localStorage.setItem(storageKey, JSON.stringify(progress));
+  localStorage.setItem(state.progressKey, JSON.stringify(progress));
   fetch("/api/progress", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "X-Learning-User": state.progressUser },
     body: JSON.stringify({ progress }),
     keepalive: true,
   }).catch(() => {});
@@ -793,6 +850,7 @@ function renderViewer(lesson) {
     video.addEventListener("timeupdate", () => {
       if (!Number.isFinite(video.currentTime)) return;
       state.progress.positions[lesson.id] = video.currentTime;
+      scheduleProgressTimeRender();
       if (Number.isFinite(video.duration)) {
         rememberLessonDuration(lesson.id, video.duration, { save: "later" });
         if (video.duration > 0 && video.currentTime / video.duration >= 0.95) {
@@ -1330,28 +1388,30 @@ function throttledSave() {
   saveProgress();
 }
 
-async function loadProgress() {
-  const localProgress = loadLocalProgress();
+async function loadProgress({ migrateLegacy }) {
+  const localProgress = loadLocalProgress({ migrateLegacy });
   try {
-    const payload = await fetchJson("/api/progress");
+    const payload = await fetchJson("/api/progress", { headers: { "X-Learning-User": state.progressUser } });
     if (payload.progress) {
       const progress = normalizeProgress(payload.progress);
-      localStorage.setItem(storageKey, JSON.stringify(progress));
+      localStorage.setItem(state.progressKey, JSON.stringify(progress));
       return progress;
     }
 
     await saveProgressToServer(localProgress);
     return localProgress;
   } catch (error) {
-    if (error.status === 401) throw error;
+    if (error.status === 401 || error.status === 409) throw error;
     console.warn("Server progress could not be loaded; using this browser's local progress.", error);
     return localProgress;
   }
 }
 
-function loadLocalProgress() {
+function loadLocalProgress({ migrateLegacy }) {
   try {
-    return normalizeProgress(JSON.parse(localStorage.getItem(storageKey) || "{}"));
+    const saved = localStorage.getItem(state.progressKey) ??
+      (migrateLegacy ? localStorage.getItem(legacyProgressKey) : null);
+    return normalizeProgress(JSON.parse(saved || "{}"));
   } catch {
     return defaultProgress();
   }
@@ -1417,7 +1477,7 @@ function clamp(value, min, max) {
 }
 
 function saveProgress() {
-  localStorage.setItem(storageKey, JSON.stringify(state.progress));
+  localStorage.setItem(state.progressKey, JSON.stringify(state.progress));
   queueServerProgressSave();
 }
 
@@ -1438,10 +1498,10 @@ async function saveProgressToServer(progress) {
   try {
     const response = await fetch("/api/progress", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-Learning-User": state.progressUser },
       body: JSON.stringify({ progress: normalizeProgress(progress) }),
     });
-    if (response.status === 401) {
+    if (response.status === 401 || response.status === 409) {
       window.location.href = "/login";
       return;
     }
@@ -1457,8 +1517,8 @@ async function saveProgressToServer(progress) {
   }
 }
 
-async function fetchJson(url) {
-  const response = await fetch(url);
+async function fetchJson(url, options) {
+  const response = await fetch(url, options);
   if (!response.ok) {
     const error = new Error(`${response.status} ${response.statusText}`);
     error.status = response.status;

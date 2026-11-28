@@ -219,6 +219,10 @@ p {
   right: 0;
   top: calc(100% + 8px);
   width: min(420px, calc(100vw - 24px));
+  max-height: min(560px, calc(100dvh - 90px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
   z-index: 40;
 }
 
@@ -238,6 +242,57 @@ p {
   gap: 4px;
   padding: 10px;
   text-align: left;
+}
+
+.library-folder > summary {
+  align-items: center;
+  border-radius: 6px;
+  cursor: pointer;
+  display: flex;
+  gap: 10px;
+  min-height: 44px;
+  padding: 8px 10px;
+  font-size: 14px;
+  font-weight: 800;
+  list-style: none;
+}
+
+.library-folder > summary::-webkit-details-marker {
+  display: none;
+}
+
+.library-folder > summary::before {
+  content: "▸";
+  color: var(--accent-strong);
+}
+
+.library-folder[open] > summary::before {
+  transform: rotate(90deg);
+}
+
+.library-folder > summary:hover,
+.library-folder.is-active > summary {
+  background: var(--soft-2);
+}
+
+.library-folder > summary small {
+  color: var(--muted);
+  font-size: 12px;
+  margin-left: auto;
+}
+
+.library-folder-items {
+  border-left: 1px solid var(--line);
+  display: grid;
+  gap: 4px;
+  margin: 4px 0 8px 16px;
+  padding-left: 8px;
+}
+
+.library-folder > summary:focus-visible,
+.library-option:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 .library-option:hover,
@@ -483,6 +538,14 @@ p {
 .progress-copy span {
   color: var(--muted);
   font-size: 13px;
+}
+
+.progress-copy .progress-time {
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  margin-left: auto;
+  white-space: nowrap;
 }
 
 .progress-track {
@@ -1832,7 +1895,7 @@ textarea:focus {
   .category-menus {
     flex: 1 1 auto;
     min-width: 0;
-    position: relative;
+    position: static;
   }
 
   .category-menu {
@@ -1846,12 +1909,12 @@ textarea:focus {
   }
 
   .category-menu-panel {
-    left: 0;
+    left: 14px;
     max-height: min(56vh, 430px);
     overflow-y: auto;
-    right: 0;
-    top: calc(100% + 8px);
-    width: 100%;
+    right: 14px;
+    top: calc(100% + 4px);
+    width: auto;
   }
 }
 
