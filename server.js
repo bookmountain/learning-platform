@@ -1,17 +1,20 @@
 import { createReadStream, mkdirSync } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes, scrypt, scryptSync, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { parseMarkdownImage } from "./markdown-image.js";
 import { inlineMarkdown } from "./markdown-inline.js";
 import { parseMarkdownTable } from "./markdown-table.js";
+import { listZipEntries, readZipEntry } from "./zip-reader.js";
 
 const appRoot = path.dirname(fileURLToPath(import.meta.url));
 const publicRoot = path.join(appRoot, "public");
 const resourcesRoot = path.join(appRoot, "resources");
+const neetcodeCollection = "neetcode";
 const coursesRoot = path.join(resourcesRoot, "courses");
 const tutorialsRoot = path.join(resourcesRoot, "tutorials");
 const dataRoot = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(appRoot, "data");
@@ -23,6 +26,27 @@ const host = process.env.HOST || "127.0.0.1";
 
 const authUser = process.env.LEARN_USERNAME || "bookm";
 const authPassword = process.env.LEARN_PASSWORD || "learn-local";
+const passwordCost = { N: 2 ** 15, r: 8, p: 3, maxmem: 64 * 1024 * 1024 };
+const derivePassword = promisify(scrypt);
+const ownerSalt = randomBytes(16);
+const ownerAccount = {
+  salt: ownerSalt,
+  hash: scryptSync(authPassword, ownerSalt, 32, passwordCost),
+};
+const accounts = new Map([[authUser, ownerAccount]]);
+const neetcodeUser = process.env.LEARN_NEETCODE_USERNAME;
+const neetcodePasswordHash = process.env.LEARN_NEETCODE_PASSWORD_HASH;
+if (neetcodeUser || neetcodePasswordHash) {
+  const encoded = /^([a-f0-9]{32}):([a-f0-9]{64})$/i.exec(neetcodePasswordHash || "");
+  if (!neetcodeUser || neetcodeUser === authUser || !encoded) {
+    throw new Error("Set a distinct LEARN_NEETCODE_USERNAME and a valid LEARN_NEETCODE_PASSWORD_HASH");
+  }
+  accounts.set(neetcodeUser, {
+    salt: Buffer.from(encoded[1], "hex"),
+    hash: Buffer.from(encoded[2], "hex"),
+  });
+}
+let pendingLogins = 0;
 const cookieSecure = process.env.COOKIE_SECURE === "true";
 const sessionCookie = "lp_session";
 const sessionTtlMs = Number(process.env.SESSION_TTL_HOURS || 168) * 60 * 60 * 1000;
@@ -32,6 +56,7 @@ const progressDb = openProgressDatabase();
 const videoExts = new Set([".mp4", ".m4v", ".webm", ".mkv", ".mov"]);
 const captionExts = new Set([".srt", ".vtt"]);
 const tutorialExts = new Set([".md", ".markdown", ".html", ".htm"]);
+const zipPreviewMaxBytes = 2 * 1024 * 1024;
 const resourceExts = new Set([
   ".html",
   ".htm",
@@ -47,6 +72,10 @@ const resourceExts = new Set([
   ".docx",
   ".ppt",
   ".pptx",
+  ".cpp",
+  ".java",
+  ".js",
+  ".py",
 ]);
 
 const mimeTypes = new Map([
@@ -77,6 +106,17 @@ const mimeTypes = new Map([
   [".csv", "text/csv; charset=utf-8"],
 ]);
 
+const resourceRoutes = [
+  ["/api/transcript/", (_req, res, file) => sendTranscript(res, file)],
+  ["/caption/", (_req, res, file) => sendCaption(res, file)],
+  ["/article/", (_req, res, file) => sendArticle(res, file)],
+  ["/media/", (req, res, file) => serveFile(req, res, resourcesRoot, file, { download: false })],
+  ["/download/", (req, res, file) => serveFile(req, res, resourcesRoot, file, { download: true })],
+  ["/download-section/", (_req, res, file) => sendSectionZip(res, file)],
+  ["/api/zip/", (_req, res, file) => sendZipListing(res, file)],
+  ["/zip-entry/", (req, res, file) => sendZipEntry(res, file, new URL(req.url || "/", "http://localhost").searchParams.get("entry") || "")],
+];
+
 createServer(async (req, res) => {
   try {
     if (!["GET", "HEAD", "POST"].includes(req.method || "")) {
@@ -87,8 +127,16 @@ createServer(async (req, res) => {
     const requestUrl = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
     const pathname = requestUrl.pathname;
 
+    if (cookieSecure && req.headers["x-forwarded-proto"] === "http") {
+      const secureUrl = new URL(`https://${req.headers.host || "localhost"}`);
+      secureUrl.pathname = pathname;
+      secureUrl.search = requestUrl.search;
+      sendRedirect(res, secureUrl.href);
+      return;
+    }
+
     if (pathname === "/login" || pathname === "/login.html") {
-      if (isAuthenticated(req)) {
+      if (getSession(req)) {
         sendRedirect(res, "/");
         return;
       }
@@ -111,65 +159,44 @@ createServer(async (req, res) => {
       return;
     }
 
-    if (!isAuthenticated(req)) {
+    const session = getSession(req);
+    if (!session) {
       requireLogin(req, res);
       return;
     }
 
     if (pathname === "/auth/status") {
-      sendJson(res, { authenticated: true, user: authUser });
+      sendJson(res, { authenticated: true, user: session.user, canMigrateLegacyProgress: session.user === authUser });
       return;
     }
 
-    if (pathname === "/api/library") {
+    if (pathname === "/api/library" || pathname === "/api/course") {
       sendJson(res, await scanLibrary());
       return;
     }
 
-    if (pathname === "/api/course") {
-      sendJson(res, await scanLibrary());
+    if (pathname === "/api/progress" && (req.method === "GET" || req.method === "POST")) {
+      const expectedUser = req.headers["x-learning-user"];
+      if ((expectedUser !== undefined || (session.user !== authUser && req.method === "POST")) &&
+          expectedUser !== encodeURIComponent(session.user)) {
+        sendJson(res, { ok: false, message: "The signed-in account changed" }, 409);
+      } else if (req.method === "GET") {
+        sendJson(res, readStoredProgress(session.user));
+      } else {
+        await handleProgressSave(req, res, session.user);
+      }
       return;
     }
 
-    if (pathname === "/api/progress" && req.method === "GET") {
-      sendJson(res, readStoredProgress(authUser));
-      return;
-    }
-
-    if (pathname === "/api/progress" && req.method === "POST") {
-      await handleProgressSave(req, res);
-      return;
-    }
-
-    if (pathname.startsWith("/api/transcript/")) {
-      await sendTranscript(res, routeRemainder(pathname, "/api/transcript/"));
-      return;
-    }
-
-    if (pathname.startsWith("/caption/")) {
-      await sendCaption(res, routeRemainder(pathname, "/caption/"));
-      return;
-    }
-
-    if (pathname.startsWith("/article/")) {
-      await sendArticle(res, routeRemainder(pathname, "/article/"));
-      return;
-    }
-
-    if (pathname.startsWith("/media/")) {
-      await serveFile(req, res, resourcesRoot, routeRemainder(pathname, "/media/"), { download: false });
-      return;
-    }
-
-    if (pathname.startsWith("/download/")) {
-      await serveFile(req, res, resourcesRoot, routeRemainder(pathname, "/download/"), {
-        download: true,
-      });
-      return;
-    }
-
-    if (pathname.startsWith("/download-section/")) {
-      await sendSectionZip(res, routeRemainder(pathname, "/download-section/"));
+    const resourceRoute = resourceRoutes.find(([prefix]) => pathname.startsWith(prefix));
+    if (resourceRoute) {
+      const [prefix, handler] = resourceRoute;
+      const requestedPath = routeRemainder(pathname, prefix);
+      const file = toPosix(path.relative(resourcesRoot, safeResolve(resourcesRoot, requestedPath)));
+      if ((prefix === "/article/" || prefix === "/media/") && file.startsWith(`${neetcodeCollection}/`)) {
+        res.setHeader("Content-Security-Policy", "sandbox allow-same-origin allow-popups allow-popups-to-escape-sandbox");
+      }
+      await handler(req, res, file);
       return;
     }
 
@@ -197,19 +224,44 @@ createServer(async (req, res) => {
 });
 
 async function handleLogin(req, res) {
-  const body = await readRequestBody(req);
+  const body = await readRequestBody(req, 8 * 1024);
   const contentType = req.headers["content-type"] || "";
-  const data = contentType.includes("application/json")
-    ? JSON.parse(body || "{}")
-    : Object.fromEntries(new URLSearchParams(body));
+  let data;
+  try {
+    data = contentType.includes("application/json")
+      ? JSON.parse(body || "{}")
+      : Object.fromEntries(new URLSearchParams(body));
+  } catch {
+    sendJson(res, { ok: false, message: "Invalid login payload" }, 400);
+    return;
+  }
 
-  if (!safeEqual(data.username || "", authUser) || !safeEqual(data.password || "", authPassword)) {
+  const { username, password } = data || {};
+  if (typeof username !== "string" || typeof password !== "string") {
+    sendJson(res, { ok: false, message: "Invalid username or password" }, 401);
+    return;
+  }
+  if (pendingLogins >= 2) {
+    sendJson(res, { ok: false, message: "Too many login requests. Try again shortly." }, 429);
+    return;
+  }
+
+  const account = accounts.get(username);
+  const { salt, hash } = account || ownerAccount;
+  pendingLogins += 1;
+  let matches;
+  try {
+    matches = timingSafeEqual(await derivePassword(password, salt, hash.length, passwordCost), hash);
+  } finally {
+    pendingLogins -= 1;
+  }
+  if (!account || !matches) {
     sendJson(res, { ok: false, message: "Invalid username or password" }, 401);
     return;
   }
 
   const sessionId = randomBytes(32).toString("base64url");
-  sessions.set(sessionId, { user: authUser, expiresAt: Date.now() + sessionTtlMs });
+  sessions.set(sessionId, { user: username, expiresAt: Date.now() + sessionTtlMs });
   res.writeHead(200, {
     "Content-Type": "application/json; charset=utf-8",
     "Set-Cookie": makeSessionCookie(sessionId),
@@ -227,7 +279,7 @@ function handleLogout(req, res) {
   res.end(JSON.stringify({ ok: true }));
 }
 
-function isAuthenticated(req) {
+function getSession(req) {
   const cookies = parseCookies(req.headers.cookie || "");
   const sessionId = cookies[sessionCookie];
   if (!sessionId) return false;
@@ -240,7 +292,7 @@ function isAuthenticated(req) {
   }
 
   session.expiresAt = Date.now() + sessionTtlMs;
-  return true;
+  return session;
 }
 
 function requireLogin(req, res) {
@@ -252,7 +304,7 @@ function requireLogin(req, res) {
   sendJson(res, { ok: false, message: "Login required" }, 401);
 }
 
-async function handleProgressSave(req, res) {
+async function handleProgressSave(req, res, user) {
   const body = await readRequestBody(req, 5 * 1024 * 1024);
   let data;
   try {
@@ -261,8 +313,8 @@ async function handleProgressSave(req, res) {
     sendJson(res, { ok: false, message: "Invalid progress payload" }, 400);
     return;
   }
-  const progress = normalizeStoredProgress(data.progress ?? data);
-  const saved = writeStoredProgress(authUser, progress);
+  const progress = normalizeStoredProgress(data?.progress ?? data);
+  const saved = writeStoredProgress(user, progress);
   sendJson(res, { ok: true, updatedAt: saved.updatedAt });
 }
 
@@ -327,6 +379,13 @@ async function scanLibrary() {
     if (course) items.push(course);
   }
 
+  if ((await readChildDirs(resourcesRoot)).includes(neetcodeCollection)) {
+    for (const folder of await readChildDirs(path.join(resourcesRoot, neetcodeCollection))) {
+      const course = await scanVideoCourse(folder, neetcodeCollection);
+      if (course) items.push(course);
+    }
+  }
+
   for (const folder of await readChildDirs(tutorialsRoot)) {
     const tutorial = await scanTutorial(folder);
     if (tutorial) items.push(tutorial);
@@ -353,12 +412,13 @@ async function scanLibrary() {
   };
 }
 
-async function scanVideoCourse(courseFolder) {
-  const courseRel = toPosix(path.join("courses", courseFolder));
+async function scanVideoCourse(courseFolder, collection = "courses") {
+  const isNeetcode = collection === neetcodeCollection;
+  const courseRel = toPosix(path.join(collection, courseFolder));
   const coursePath = path.join(resourcesRoot, courseRel);
-  const sectionDirs = (await readChildDirs(coursePath))
-    .filter(isNumberedSectionFolder)
-    .sort(naturalCompare);
+  const childDirs = await readChildDirs(coursePath);
+  const sectionDirs = childDirs.filter(isNumberedSectionFolder);
+  if (isNeetcode && !sectionDirs.length) sectionDirs.push("", ...childDirs);
 
   if (!sectionDirs.length) return null;
 
@@ -368,7 +428,9 @@ async function scanVideoCourse(courseFolder) {
   let totalResources = 0;
 
   for (const sectionFolder of sectionDirs) {
-    const parsedSection = parseSectionName(sectionFolder);
+    const parsedSection = isNumberedSectionFolder(sectionFolder)
+      ? parseSectionName(sectionFolder)
+      : { index: sections.length + 1, title: "Lessons" };
     const sectionRel = toPosix(path.join(courseRel, sectionFolder));
     const sectionPath = path.join(resourcesRoot, sectionRel);
     const fileEntries = (await readdir(sectionPath, { withFileTypes: true }))
@@ -385,11 +447,7 @@ async function scanVideoCourse(courseFolder) {
     const unnumberedResources = [];
 
     for (const asset of assets) {
-      if (videoExts.has(asset.ext)) totalVideos += 1;
-      if (captionExts.has(asset.ext)) totalCaptions += 1;
-      if (isResource(asset)) totalResources += 1;
-
-      if (!asset.number) {
+      if (asset.number === null) {
         if (isResource(asset)) unnumberedResources.push(asset);
         continue;
       }
@@ -415,6 +473,10 @@ async function scanVideoCourse(courseFolder) {
       .filter(Boolean);
 
     const sectionResources = assets.filter(isResource);
+    if (isNeetcode && !lectures.length) continue;
+    totalVideos += assets.filter((asset) => videoExts.has(asset.ext)).length;
+    totalCaptions += assets.filter((asset) => captionExts.has(asset.ext)).length;
+    totalResources += sectionResources.length;
 
     sections.push({
       id: base64Url(sectionRel),
@@ -430,8 +492,13 @@ async function scanVideoCourse(courseFolder) {
     });
   }
 
-  const title = await readCourseTitle(coursePath, folderTitle(courseFolder));
-  const id = base64Url(`course:${courseFolder}`);
+  if (!sections.length) return null;
+
+  const folderLabel = folderTitle(courseFolder);
+  const title = isNeetcode
+    ? folderLabel.replace(/^Neetcode\b/i, "NeetCode")
+    : await readCourseTitle(coursePath, folderLabel);
+  const id = base64Url(`${isNeetcode ? neetcodeCollection : "course"}:${courseFolder}`);
   return {
     id,
     type: "course",
@@ -646,7 +713,7 @@ function chooseCaption(video, captions) {
 
 async function servePublic(req, res, pathname) {
   const relPath = pathname === "/" ? "index.html" : pathname.slice(1);
-  if (!["index.html", "app.js", "progress.js", "styles.css", "time.js"].includes(relPath)) return false;
+  if (!["index.html", "app.js", "file-viewer.js", "progress.js", "styles.css", "time.js"].includes(relPath)) return false;
   await serveFile(req, res, publicRoot, relPath, { download: false });
   return true;
 }
@@ -751,6 +818,41 @@ async function sendTranscript(res, requestedPath) {
   const text = await readFile(absolutePath, "utf8");
   const cues = ext === ".srt" ? parseSrt(text) : parseVtt(text);
   sendJson(res, cues);
+}
+
+async function sendZipListing(res, requestedPath) {
+  const absolutePath = safeResolve(resourcesRoot, requestedPath);
+  if (path.extname(absolutePath).toLowerCase() !== ".zip") {
+    sendText(res, 404, "Archive not found");
+    return;
+  }
+
+  const entries = (await listZipEntries(absolutePath))
+    .filter((entry) => !entry.directory && !isIgnoredZipEntry(entry.name))
+    .map((entry) => ({ name: entry.name, size: entry.size, previewable: !entry.encrypted && entry.size <= zipPreviewMaxBytes }))
+    .sort((a, b) => naturalCompare(a.name, b.name));
+  sendJson(res, { entries, maxPreviewBytes: zipPreviewMaxBytes });
+}
+
+async function sendZipEntry(res, requestedPath, entryName) {
+  const absolutePath = safeResolve(resourcesRoot, requestedPath);
+  if (path.extname(absolutePath).toLowerCase() !== ".zip" || !entryName) {
+    sendText(res, 404, "Archive entry not found");
+    return;
+  }
+
+  const data = await readZipEntry(absolutePath, entryName, zipPreviewMaxBytes);
+  res.writeHead(200, {
+    "Cache-Control": "private, no-store",
+    "Content-Type": "application/octet-stream",
+    "Content-Length": data.length,
+    "X-Content-Type-Options": "nosniff",
+  });
+  res.end(data);
+}
+
+function isIgnoredZipEntry(name) {
+  return name.split("/").some((part) => part === "__MACOSX" || part === ".DS_Store" || part.startsWith("._"));
 }
 
 async function sendSectionZip(res, sectionRel) {
@@ -938,7 +1040,7 @@ function parseTutorialSectionName(folderName, fallbackIndex) {
 }
 
 function parseLectureFileName(stem) {
-  const match = stem.match(/^(\d{1,4})[.\s_-]+(.+)$/);
+  const match = stem.trimStart().match(/^(\d{1,4})[.\s_-]+(.+)$/);
   return {
     number: match ? Number(match[1]) : null,
     title: humanTitle(match ? match[2] : stem),
@@ -1568,13 +1670,8 @@ function makeSessionCookie(sessionId) {
 }
 
 function clearSessionCookie() {
-  return `${sessionCookie}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`;
-}
-
-function safeEqual(a, b) {
-  const left = Buffer.from(String(a));
-  const right = Buffer.from(String(b));
-  return left.length === right.length && timingSafeEqual(left, right);
+  const secure = cookieSecure ? "; Secure" : "";
+  return `${sessionCookie}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secure}`;
 }
 
 function contentDisposition(fileName) {

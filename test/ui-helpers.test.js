@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { applyLessonCompletion } from "../public/progress.js";
+import { applyLessonCompletion, summarizeCourseTime } from "../public/progress.js";
 import { formatDuration, formatTime } from "../public/time.js";
 
 test("formatTime renders transcript-style timestamps", () => {
@@ -28,4 +28,21 @@ test("applyLessonCompletion only mutates when the completion state changes", () 
 
   assert.equal(applyLessonCompletion(completed, "lessonB", false), true);
   assert.deepEqual(completed, { lessonA: true });
+});
+
+test("summarizeCourseTime counts completed lessons fully and others by position", () => {
+  const lessons = [
+    { id: "a", video: {} },
+    { id: "b", video: {} },
+    { id: "c", video: {} },
+    { id: "d", video: {} },
+    { id: "doc" },
+  ];
+  const durations = { a: 600, b: 300, c: 1200 };
+  const summary = summarizeCourseTime(lessons, {
+    completed: { a: true, doc: true },
+    positions: { b: 120, c: 5000 },
+    durationOf: (lesson) => durations[lesson.id],
+  });
+  assert.deepEqual(summary, { total: 2100, watched: 600 + 120 + 1200, remaining: 180, unknown: 1 });
 });

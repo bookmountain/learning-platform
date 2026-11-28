@@ -1,7 +1,8 @@
-import { applyLessonCompletion } from "./progress.js";
+import { createFileViewer, isViewableResource } from "./file-viewer.js";
+import { applyLessonCompletion, summarizeCourseTime } from "./progress.js";
 import { formatDuration, formatTime } from "./time.js";
 
-const storageKey = "learning-platform-progress-v2";
+const legacyProgressKey = "learning-platform-progress-v2";
 const layoutKey = "learning-platform-layout-v1";
 const themeKey = "learning-platform-theme-v1";
 const seekStepSeconds = 5;
@@ -11,12 +12,15 @@ const durationProbeConcurrency = 2;
 const durationProbeDelayMs = 80;
 const durationProbeTimeoutMs = 12000;
 const temporaryRateChanges = new WeakMap();
+const wideLayoutQuery = window.matchMedia("(min-width: 981px)");
 const state = {
   library: null,
   activeItem: null,
   lessons: [],
   currentId: null,
-  progress: loadLocalProgress(),
+  progress: defaultProgress(),
+  progressKey: null,
+  progressUser: null,
   theme: initialTheme(),
   wideVideo: localStorage.getItem(layoutKey) === "wide-video",
   transcript: [],
@@ -37,6 +41,7 @@ const state = {
   tutorialRenderVersion: 0,
   tutorialScrollSaveTimer: null,
   tutorialScrollRestoring: false,
+  progressTimeFrame: null,
 };
 
 const els = {
@@ -62,6 +67,7 @@ const els = {
   overallPercent: document.querySelector("#overallPercent"),
   overallCount: document.querySelector("#overallCount"),
   overallBar: document.querySelector("#overallBar"),
+  overallTime: document.querySelector("#overallTime"),
   viewer: document.querySelector("#viewer"),
   playbackControls: document.querySelector("#playbackControls"),
   playbackRate: document.querySelector("#playbackRate"),
@@ -69,6 +75,8 @@ const els = {
   lessonTitle: document.querySelector("#lessonTitle"),
   prevLesson: document.querySelector("#prevLesson"),
   wideMode: document.querySelector("#wideMode"),
+  fullscreenButton: document.querySelector("#fullscreenButton"),
+  topbar: document.querySelector(".topbar"),
   nextLesson: document.querySelector("#nextLesson"),
   markComplete: document.querySelector("#markComplete"),
   resourceStrip: document.querySelector("#resourceStrip"),
@@ -79,12 +87,40 @@ const els = {
   logoutButton: document.querySelector("#logoutButton"),
 };
 
+const fileViewer = createFileViewer(
+  {
+    filePanel: document.querySelector("#filePanel"),
+    fileTabs: document.querySelector("#fileTabs"),
+    fileDownload: document.querySelector("#fileDownload"),
+    fileClose: document.querySelector("#fileClose"),
+    fileTree: document.querySelector("#fileTree"),
+    filePath: document.querySelector("#filePath"),
+    fileCopy: document.querySelector("#fileCopy"),
+    fileMessage: document.querySelector("#fileMessage"),
+    fileCode: document.querySelector("#fileCode"),
+    fileImage: document.querySelector("#fileImage"),
+  },
+  { encodePath }
+);
+
 applyTheme(state.theme);
+trackTopbarHeight();
 init();
+
+function trackTopbarHeight() {
+  const update = () =>
+    document.documentElement.style.setProperty("--topbar-height", `${Math.ceil(els.topbar.getBoundingClientRect().height)}px`);
+  update();
+  if ("ResizeObserver" in window) new ResizeObserver(update).observe(els.topbar);
+  else window.addEventListener("resize", update);
+}
 
 async function init() {
   try {
-    state.progress = await loadProgress();
+    const { user, canMigrateLegacyProgress } = await fetchJson("/auth/status");
+    state.progressUser = encodeURIComponent(user);
+    state.progressKey = `${legacyProgressKey}:${state.progressUser}`;
+    state.progress = await loadProgress({ migrateLegacy: canMigrateLegacyProgress });
     state.library = await fetchJson("/api/library");
     bindEvents();
     renderLibrary();
@@ -96,7 +132,7 @@ async function init() {
       state.library.items.find((item) => item.id === state.progress.lastItemId) || state.library.items[0];
     selectItem(rememberedItem?.id);
   } catch (error) {
-    if (error.status === 401) {
+    if (error.status === 401 || error.status === 409) {
       window.location.href = "/login";
       return;
     }
@@ -112,6 +148,8 @@ function bindEvents() {
   els.prevLesson.addEventListener("click", () => moveLesson(-1, { autoplay: true }));
   els.nextLesson.addEventListener("click", () => moveLesson(1, { autoplay: true }));
   els.wideMode.addEventListener("click", () => setWideVideo(!state.wideVideo));
+  wideLayoutQuery.addEventListener("change", () => applyWideVideo());
+  els.fullscreenButton.addEventListener("click", () => enterVideoFullscreen());
   els.playbackRate.addEventListener("change", () => setPersistentPlaybackRate(els.playbackRate.value));
   els.themeToggle.addEventListener("click", () => toggleTheme());
   els.tutorialPrev.addEventListener("click", () => moveLesson(-1));
@@ -149,6 +187,9 @@ function bindEvents() {
   els.tutorialMain.addEventListener("scroll", handleTutorialScroll, { passive: true });
   window.addEventListener("scroll", handleTutorialScroll, { passive: true });
   window.addEventListener("pagehide", flushProgressForPageExit);
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) window.location.reload();
+  });
 }
 
 function selectItem(itemId, preferredLessonId = null) {
@@ -193,8 +234,12 @@ function selectLesson(lessonId, options = {}) {
 }
 
 function renderLibrary() {
+  const openFolders = new Set(
+    [...els.courseLibraryList.querySelectorAll(".library-folder[open]")].map((folder) => folder.dataset.folder)
+  );
   els.courseLibraryList.innerHTML = "";
   els.tutorialLibraryList.innerHTML = "";
+  const courseFolders = new Map();
   let courseCount = 0;
   let tutorialCount = 0;
 
@@ -217,7 +262,28 @@ function renderLibrary() {
       els.tutorialLibraryList.append(button);
     } else {
       courseCount += 1;
-      els.courseLibraryList.append(button);
+      const folderName = item.path.startsWith("neetcode/") ? "NeetCode" :
+        /^Udemy\b/i.test(item.folder) ? "Udemy" : "Other courses";
+      if (!courseFolders.has(folderName)) {
+        const folder = document.createElement("details");
+        folder.className = "library-folder";
+        folder.dataset.folder = folderName;
+        folder.open = openFolders.has(folderName);
+        const summary = document.createElement("summary");
+        const label = document.createElement("span");
+        label.textContent = folderName;
+        const count = document.createElement("small");
+        const children = document.createElement("div");
+        children.className = "library-folder-items";
+        summary.append(label, count);
+        folder.append(summary, children);
+        els.courseLibraryList.append(folder);
+        courseFolders.set(folderName, { folder, children, count });
+      }
+      const group = courseFolders.get(folderName);
+      group.children.append(button);
+      group.count.textContent = String(group.children.childElementCount);
+      group.folder.classList.toggle("is-active", Boolean(group.children.querySelector(".is-active")));
     }
   }
 
@@ -241,13 +307,15 @@ function renderEmptyLibrary() {
   els.overallPercent.textContent = "0%";
   els.overallCount.textContent = "No lessons scanned";
   els.overallBar.style.width = "0%";
+  els.overallTime.hidden = true;
   els.sectionList.innerHTML = `<p class="empty-state">No courses or tutorials were found in the mounted resources folder.</p>`;
   els.viewer.className = "viewer error";
   els.viewer.innerHTML = `<p>No learning materials found.</p>`;
   els.lessonMeta.textContent = "Ready";
   els.lessonTitle.textContent = "No lesson selected";
   els.resourceStrip.hidden = true;
-  els.transcriptList.innerHTML = `<p class="empty-state">Mount a folder containing courses/ and tutorials/ into /app/resources.</p>`;
+  fileViewer.hide();
+  els.transcriptList.innerHTML = `<p class="empty-state">Mount a folder containing courses/, neetcode/, or tutorials/ into /app/resources.</p>`;
   els.playlistCount.textContent = "0 lessons";
   els.wideSectionList.innerHTML = "";
 }
@@ -316,7 +384,8 @@ function setWideVideo(enabled) {
 }
 
 function applyWideVideo() {
-  const activeForCourse = state.wideVideo && state.activeItem?.type !== "tutorial";
+  // Wide view only re-arranges the desktop two-column layout; small screens are already single-column.
+  const activeForCourse = state.wideVideo && wideLayoutQuery.matches && state.activeItem?.type !== "tutorial";
   document.body.classList.toggle("wide-video-mode", activeForCourse);
   els.wideMode.textContent = activeForCourse ? "Standard view" : "Wide view";
   els.wideMode.setAttribute("aria-pressed", String(activeForCourse));
@@ -331,6 +400,26 @@ function renderProgress() {
   els.overallPercent.textContent = `${percent}%`;
   els.overallCount.textContent = `${completed} of ${state.lessons.length} lessons complete`;
   els.overallBar.style.width = `${percent}%`;
+  renderProgressTime();
+}
+
+function renderProgressTime() {
+  state.progressTimeFrame = null;
+  const time = summarizeCourseTime(state.lessons, {
+    completed: state.progress.completed,
+    positions: state.progress.positions,
+    durationOf: lessonDuration,
+  });
+  els.overallTime.hidden = !time.total;
+  if (!time.total) return;
+  els.overallTime.textContent = `${formatTime(time.watched)} / ${formatTime(time.total)}`;
+  els.overallTime.title = `${formatTime(time.remaining)} left`;
+}
+
+// Durations and playback positions change often (probes, timeupdate); batch redraws per frame.
+function scheduleProgressTimeRender() {
+  if (state.progressTimeFrame) return;
+  state.progressTimeFrame = window.requestAnimationFrame(renderProgressTime);
 }
 
 function renderSidebar() {
@@ -528,6 +617,7 @@ function rememberLessonDuration(lessonId, duration, options = {}) {
 
   state.progress.durations[lessonId] = nextDuration;
   updateLessonDurationInRenderedLists(lessonId);
+  scheduleProgressTimeRender();
 
   if (options.save === "now") saveProgress();
   else if (options.save !== false) throttledSave();
@@ -697,10 +787,10 @@ function restoreTutorialScroll(lessonId, renderVersion) {
 function flushProgressForPageExit() {
   rememberCurrentTutorialScroll();
   const progress = normalizeProgress(state.progress);
-  localStorage.setItem(storageKey, JSON.stringify(progress));
+  localStorage.setItem(state.progressKey, JSON.stringify(progress));
   fetch("/api/progress", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "X-Learning-User": state.progressUser },
     body: JSON.stringify({ progress }),
     keepalive: true,
   }).catch(() => {});
@@ -760,6 +850,7 @@ function renderViewer(lesson) {
     video.addEventListener("timeupdate", () => {
       if (!Number.isFinite(video.currentTime)) return;
       state.progress.positions[lesson.id] = video.currentTime;
+      scheduleProgressTimeRender();
       if (Number.isFinite(video.duration)) {
         rememberLessonDuration(lesson.id, video.duration, { save: "later" });
         if (video.duration > 0 && video.currentTime / video.duration >= 0.95) {
@@ -811,6 +902,7 @@ function renderResources(lesson) {
   const resources = lesson.resources || [];
   els.resourceStrip.innerHTML = "";
   els.resourceStrip.hidden = resources.length === 0;
+  fileViewer.showLesson(lesson);
   if (!resources.length) return;
 
   const title = document.createElement("strong");
@@ -825,7 +917,13 @@ function renderResourceLinks(resources, container) {
     item.className = "resource-chip";
     item.innerHTML = `<span>${escapeHtml(resource.name)}</span>`;
 
-    if (isOpenable(resource.ext)) {
+    if (isViewableResource(resource.ext)) {
+      const view = document.createElement("button");
+      view.type = "button";
+      view.textContent = "View";
+      view.addEventListener("click", () => fileViewer.showResource(resource));
+      item.append(view);
+    } else if (isOpenable(resource.ext)) {
       const open = document.createElement("a");
       open.href = resource.mediaUrl;
       open.target = "_blank";
@@ -954,6 +1052,28 @@ function updateActiveCue(time) {
 
 function activeVideo() {
   return els.viewer.querySelector("video");
+}
+
+async function enterVideoFullscreen() {
+  const video = activeVideo();
+  if (!video) return;
+  try {
+    if (video.requestFullscreen) {
+      await video.requestFullscreen();
+    } else if (video.webkitEnterFullscreen) {
+      // iPhone has no element Fullscreen API; only the native video player can go fullscreen.
+      video.webkitEnterFullscreen();
+      return;
+    } else if (video.webkitRequestFullscreen) {
+      video.webkitRequestFullscreen();
+    } else {
+      return;
+    }
+    await screen.orientation?.lock?.("landscape").catch(() => {});
+  } catch (error) {
+    if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
+    else console.error(error);
+  }
 }
 
 function seekTo(seconds) {
@@ -1268,28 +1388,30 @@ function throttledSave() {
   saveProgress();
 }
 
-async function loadProgress() {
-  const localProgress = loadLocalProgress();
+async function loadProgress({ migrateLegacy }) {
+  const localProgress = loadLocalProgress({ migrateLegacy });
   try {
-    const payload = await fetchJson("/api/progress");
+    const payload = await fetchJson("/api/progress", { headers: { "X-Learning-User": state.progressUser } });
     if (payload.progress) {
       const progress = normalizeProgress(payload.progress);
-      localStorage.setItem(storageKey, JSON.stringify(progress));
+      localStorage.setItem(state.progressKey, JSON.stringify(progress));
       return progress;
     }
 
     await saveProgressToServer(localProgress);
     return localProgress;
   } catch (error) {
-    if (error.status === 401) throw error;
+    if (error.status === 401 || error.status === 409) throw error;
     console.warn("Server progress could not be loaded; using this browser's local progress.", error);
     return localProgress;
   }
 }
 
-function loadLocalProgress() {
+function loadLocalProgress({ migrateLegacy }) {
   try {
-    return normalizeProgress(JSON.parse(localStorage.getItem(storageKey) || "{}"));
+    const saved = localStorage.getItem(state.progressKey) ??
+      (migrateLegacy ? localStorage.getItem(legacyProgressKey) : null);
+    return normalizeProgress(JSON.parse(saved || "{}"));
   } catch {
     return defaultProgress();
   }
@@ -1355,7 +1477,7 @@ function clamp(value, min, max) {
 }
 
 function saveProgress() {
-  localStorage.setItem(storageKey, JSON.stringify(state.progress));
+  localStorage.setItem(state.progressKey, JSON.stringify(state.progress));
   queueServerProgressSave();
 }
 
@@ -1376,10 +1498,10 @@ async function saveProgressToServer(progress) {
   try {
     const response = await fetch("/api/progress", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-Learning-User": state.progressUser },
       body: JSON.stringify({ progress: normalizeProgress(progress) }),
     });
-    if (response.status === 401) {
+    if (response.status === 401 || response.status === 409) {
       window.location.href = "/login";
       return;
     }
@@ -1395,8 +1517,8 @@ async function saveProgressToServer(progress) {
   }
 }
 
-async function fetchJson(url) {
-  const response = await fetch(url);
+async function fetchJson(url, options) {
+  const response = await fetch(url, options);
   if (!response.ok) {
     const error = new Error(`${response.status} ${response.statusText}`);
     error.status = response.status;

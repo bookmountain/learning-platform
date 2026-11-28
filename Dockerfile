@@ -12,6 +12,7 @@ COPY server.js ./
 COPY markdown-image.js ./
 COPY markdown-inline.js ./
 COPY markdown-table.js ./
+COPY zip-reader.js ./
 COPY public ./public
 COPY scripts ./scripts
 COPY requirements.txt ./

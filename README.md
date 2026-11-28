@@ -12,7 +12,7 @@ The app is intentionally a small skeleton: it scans a local `resources/` folder,
 - Video: native HTML `<video>` with local media and subtitle tracks.
 - Text tutorials: Markdown/HTML rendered in the browser.
 - Progress and playback preferences: server-side SQLite, with browser `localStorage` as a fallback/cache.
-- Auth: username/password from environment variables, with in-memory HTTP-only cookie sessions.
+- Auth: environment-configured accounts with in-memory HTTP-only cookie sessions.
 - Conversion tooling: optional Python script using Microsoft MarkItDown for one-time HTML-to-Markdown conversion.
 
 ## Content Layout
@@ -23,13 +23,15 @@ Put downloaded material here:
 resources/
   courses/
     your-video-course/
+  neetcode/
+    your-neetcode-course/
   tutorials/
     your-text-tutorial/
 ```
 
 `resources/` is ignored by Git on purpose. Keep course videos, captions, PDFs, zips, and paid/downloaded material out of the repository.
 
-`data/` is also ignored by Git. It stores `progress.sqlite3`, the single-user progress database.
+`data/` is also ignored by Git. It stores each account's progress in `progress.sqlite3`.
 
 The server scans `resources/` when the library API is loaded, so adding/removing course content does not require a database. If you change code, restart the Node/Docker process; if you only add files under `resources/`, refresh the page.
 
@@ -59,6 +61,8 @@ Expected shape:
 - Unnumbered files inside a section are still treated as downloadable section resources.
 
 Supported video/caption types include `mp4`, `m4v`, `webm`, `mkv`, `mov`, `srt`, and `vtt`.
+
+Put NeetCode course folders directly under `resources/neetcode/`. The scanner can read numbered sections, numbered lesson files directly in a course folder, or lessons inside an unnumbered export folder when a course has no numbered sections.
 
 ## Import Text Tutorials
 
@@ -135,6 +139,8 @@ If HTTPS is terminated by Cloudflare or a reverse proxy, also set:
 COOKIE_SECURE=true
 ```
 
+This sets the Secure flag on session cookies and redirects requests that the proxy marks as HTTP with `X-Forwarded-Proto`.
+
 ## Progress Sync
 
 Progress is stored server-side in SQLite at:
@@ -145,20 +151,25 @@ data/progress.sqlite3
 
 SQLite is an embedded file database, so this does not require a separate database server or container. The Node app still needs to run because it serves the private files, login, and progress API.
 
-This syncs completed lessons, playback positions, playback speed/volume, and the current course across your devices after login. The browser still keeps a local fallback copy; if the server database is empty, the first device migrates its local progress into SQLite.
+This syncs completed lessons, playback positions, playback speed/volume, and the current course across your devices after login. The browser keeps a separate local fallback for each account. When the main account has no saved server progress, its browser can import progress from the earlier single-account version.
 
 For Docker, keep `data/` as a writable bind mount so progress survives image rebuilds and container replacement.
 
 ## How Login Works
 
-There is no user table. The server compares the submitted username/password against `LEARN_USERNAME` and `LEARN_PASSWORD`.
+Both accounts can access all courses and tutorials, including NeetCode, and track progress separately. The main account uses `LEARN_USERNAME` and `LEARN_PASSWORD`. To enable the additional account, set `LEARN_NEETCODE_USERNAME` to a distinct username and `LEARN_NEETCODE_PASSWORD_HASH` to a salted scrypt hash. For Docker Compose, set these in the uncommitted `.env` file.
 
-On successful login, it creates a random session ID, stores that session in memory, and sends the browser an HTTP-only cookie. This is fine for a private single-user app, but it means:
+Generate the hash by entering the desired password at the hidden prompt in Bash:
 
-- sessions are cleared when the Node process/container restarts;
-- there is no multi-user account management.
+```sh
+(
+  read -r -s -p 'NeetCode password: ' neetcode_password
+  printf '\n' >&2
+  printf '%s' "$neetcode_password" | node -e 'const { randomBytes, scryptSync } = require("node:crypto"); const salt = randomBytes(16); const hash = scryptSync(require("node:fs").readFileSync(0), salt, 32, { N: 32768, r: 8, p: 3, maxmem: 67108864 }); console.log(salt.toString("hex") + ":" + hash.toString("hex"));'
+)
+```
 
-If this becomes multi-user, the next step is to use hashed passwords and per-user progress rows.
+On successful login, the server stores the account and session ID in memory and sends the browser an HTTP-only cookie. Restarting the server clears active sessions.
 
 ## Convert HTML Tutorials to Markdown
 
@@ -188,13 +199,14 @@ cd learning-platform
 mkdir -p resources/courses resources/tutorials data
 ```
 
-Copy your course/tutorial folders into `resources/`, or point Docker at an existing library folder. The folder mounted into the container must contain `courses/` and `tutorials/`.
+Copy your course/tutorial folders into `resources/`, or point Docker at an existing library folder. The app scans `courses/`, `neetcode/`, and `tutorials/` within that mount.
 
 For example, if your VM already has this:
 
 ```text
 /home/book/learnings/
   courses/
+  neetcode/
   tutorials/
 ```
 

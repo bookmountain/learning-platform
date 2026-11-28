@@ -75,6 +75,7 @@
               <div class="progress-copy">
                 <strong id="overallPercent">0%</strong>
                 <span id="overallCount">Loading...</span>
+                <span id="overallTime" class="progress-time" hidden></span>
               </div>
               <div class="progress-track" aria-hidden="true">
                 <div id="overallBar" class="progress-fill"></div>
@@ -112,6 +113,12 @@
                 </select>
               </label>
               <span class="shortcut-hint">Space: play/pause; hold 2x; C captions</span>
+              <button id="fullscreenButton" class="fullscreen-button" type="button" aria-label="Play video fullscreen">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />
+                </svg>
+                <span>Fullscreen</span>
+              </button>
             </div>
             <div id="viewer" class="viewer loading">Loading library...</div>
           </div>
@@ -132,6 +139,29 @@
         </section>
 
         <section class="study-grid">
+          <div id="filePanel" class="study-panel file-panel" hidden>
+            <div class="panel-heading">
+              <h3>Files</h3>
+              <div id="fileTabs" class="file-tabs" aria-label="Lesson resources"></div>
+              <div class="file-actions">
+                <a id="fileDownload" href="#">Download</a>
+                <button id="fileClose" type="button">Close</button>
+              </div>
+            </div>
+            <div class="file-body">
+              <nav id="fileTree" class="file-tree" aria-label="Files in archive"></nav>
+              <div class="file-content">
+                <div class="file-content-heading">
+                  <span id="filePath" class="file-path"></span>
+                  <button id="fileCopy" type="button" hidden>Copy</button>
+                </div>
+                <p id="fileMessage" class="file-note" hidden></p>
+                <pre id="fileCode" class="file-code" hidden></pre>
+                <img id="fileImage" class="file-image" alt="" hidden />
+              </div>
+            </div>
+          </div>
+
           <div class="study-panel transcript-panel">
             <div class="panel-heading">
               <h3 id="supportTitle">Transcript</h3>
